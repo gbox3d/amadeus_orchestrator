@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "amadeus-orchestrator"
+version = "0.2.0"
+description = "ASR-first orchestrator client with real-time PySide6 UI for MiracleASRServer"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26,<3",
+    "pyside6>=6.7",
+    "python-dotenv>=1.2.1",
+    "sounddevice>=0.4.6",
+    "soundfile>=0.13.1",
+]
+
+[project.scripts]
+amadeus-orchestrator-mic-transcribe = "amadeus_orchestrator.cli.mic_transcribe:main"
+amadeus-orchestrator-realtime = "amadeus_orchestrator.ui.realtime_window:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/amadeus_orchestrator"]
