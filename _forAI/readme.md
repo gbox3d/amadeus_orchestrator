@@ -2,13 +2,13 @@
 
 ## 한 줄 요약
 
-`amadeus_orchestrator`는 장기적으로 아바타/엔진 계층과 여러 AI 서비스 계층 사이에 놓이는 오케스트레이터를 목표로 한다. 다만 현재 구현은 그 전체 비전의 일부일 뿐이며, 실제 코드베이스는 `NeuroFlow` 기반 `MiracleASRServer`에 연결하는 ASR 전용 network edge client다.
+`amadeus_orchestrator`는 장기적으로 아바타/엔진 계층과 여러 AI 서비스 계층 사이에 놓이는 오케스트레이터를 목표로 한다. 현재 구현은 NeuroFlow ASR 서버에 NFCP 프로토콜로 연결하는 ASR 전용 클라이언트 패키지다.
 
 ## 목표 재정의
 
 - 최종 방향: 아바타 애플리케이션이 `amadeus_orchestrator`를 통해 LLM, ASR, TTS, 각종 AI 기능을 사용하는 구조
 - AI 베이스 시스템: `E:\work\Aurora\NeuroFlow`
-- 현재 구현 범위: `MiracleASRServer`에 붙는 ASR 전용 클라이언트 UI/CLI
+- 현재 구현 범위: NeuroFlow ASR 서버(NFCP)에 붙는 ASR 전용 클라이언트 — 터미널 CLI, PySide6 UI
 - 아직 없는 것: 아바타용 서버 API, MCP 서버/클라이언트, LLM/TTS 오케스트레이션, 엔진 SDK 계층
 
 ## 개념 정리
@@ -41,13 +41,17 @@
 
 ## 현재 구현 위치
 
-현재 동작 구조는 아래에 가깝다.
+현재 동작 구조는 두 경로가 공존한다.
 
 ```text
-사용자 마이크 / PySide6 UI / CLI
-  -> amadeus_orchestrator
-  -> MiracleASRServer
-  -> NeuroFlow ASR core
+[NFCP 경로 — 주 스트리밍]
+마이크 -> MicrophoneStream -> PCM_S16LE -> NfcpStreamClient -> NeuroFlow ASR 서버
+                                                            <- PARTIAL / FINAL text
+실행: realtime_transcribe.py (CLI) 또는 realtime_window.py (PySide6 UI)
+
+[레거시 경로 — one-shot]
+마이크 -> WAV 녹음 -> MiracleAsrClient -> (구형 MiracleASR 프로토콜 TCP) -> ASR 서버
+실행: mic_transcribe.py (대화형 CLI)
 ```
 
 장기적으로 생각하는 구조는 아래다.
@@ -75,7 +79,7 @@ Unity / Unreal / 기타 엔진 기반 아바타
 
 - `inventory.md`: 현재 저장소 구조, 구현된 모듈, 런타임 자산, 남은 공백
 - `plan.md`: 새 목표 기준에서의 다음 정리 단계와 우선 작업
-- `memo.md`: 경계 정의, MCP 관련 판단, 프로토콜 메모, 남은 질문
+- `memo.md`: 경계 정의, 프로토콜 메모, 남은 질문
 - `dev_log.md`: `_forAI` 문서 동기화 이력
 
 ## 저장소
@@ -85,22 +89,19 @@ Unity / Unreal / 기타 엔진 기반 아바타
 
 ## 중요한 형제 저장소
 
-- `E:\work\Aurora\NeuroFlow`: AI 베이스 시스템. ASR core를 포함한 멀티모달 런타임
-- `E:\work\Aurora\MiracleASRServer`: 현재 `amadeus_orchestrator`가 직접 연결하는 ASR 서버 런타임
+- `E:\work\Aurora\NeuroFlow`: AI 베이스 시스템. ASR core 포함, NFCP 프로토콜 서버(`nf-asr-server`) 제공
 
 ## `_forAI` 밖에서 같이 볼 문서
 
 - `E:\work\Aurora\amadeus_orchestrator\README.md`: 공개용 사용 문서. 현재 실행 가능한 기능과 구조 설명
 - `E:\work\Aurora\amadeus_orchestrator\pyproject.toml`: 패키지 메타데이터와 엔트리포인트
 - `E:\work\Aurora\NeuroFlow\README.md`: AI 베이스 시스템의 canonical 경계와 실행 방식
-- `E:\work\Aurora\MiracleASRServer\README.md`: 현재 ASR 서버 실행 방식과 런타임 가정
-- `E:\work\Aurora\MiracleASRServer\asr_protocol.md`: 현재 클라이언트가 따라야 하는 TCP 프로토콜 기준 문서
 
 ## 현재 구현 기준 핵심 정리
 
 - `amadeus_orchestrator`는 아직 자체 오케스트레이터 서버가 아니라 클라이언트 패키지다.
-- 구현된 기능은 one-shot 마이크 녹음 전송과 실시간 스트리밍 ASR UI다.
-- 현재 네트워크 경계는 `MiracleASRServer`의 little-endian TCP 프로토콜 하나뿐이다.
+- 구현된 기능은 one-shot 마이크 녹음 전사, 실시간 스트리밍 ASR CLI, 실시간 스트리밍 ASR UI(PySide6)다.
+- NFCP 경로(스트리밍)는 NeuroFlow ASR 서버에 직접 연결한다. 레거시 경로(one-shot)는 구형 TCP 프로토콜을 사용한다.
 - `NeuroFlow`는 직접 import 대상이 아니라, 서버 뒤쪽의 AI 베이스 시스템으로 보는 편이 맞다.
 - 현재 구현만 놓고 보면 `amadeus_orchestrator`는 "미래 오케스트레이터 구조를 향한 첫 번째 ASR 전용 접점"이다.
 - 따라서 현재 repo를 설명할 때는 "오케스트레이터 후보" 또는 "오케스트레이터 방향의 초기 구현"이라고 쓰는 것이 가장 정확하다.
@@ -108,7 +109,7 @@ Unity / Unreal / 기타 엔진 기반 아바타
 ## 작업 가정
 
 - 같은 PC에서 돌리더라도 `amadeus_orchestrator`는 네트워크 경계 너머의 서비스를 사용한다.
-- `MiracleASRServer`나 `NeuroFlow` 코드를 직접 끌어다 쓰지 않는다.
+- `NeuroFlow` 코드를 직접 끌어다 쓰지 않는다.
 - 부분 인식 결과는 delta patch가 아니라 "지금까지 누적된 전체 텍스트"로 해석한다.
 - 문서와 코드 모두에서 "장기 목표"와 "현재 구현"을 명확히 분리해서 표현해야 한다.
 - 현재 저장소에는 자동화 테스트가 없고, git 초기화도 되어 있지 않다.

@@ -41,13 +41,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from amadeus_orchestrator.client.protocol import (
-    FORMAT_CODE_PCM_S16LE,
+from amadeus_orchestrator.client.streaming_client import (
+    NfcpStreamClient,
     STREAM_EVENT_FINAL,
     STREAM_EVENT_PARTIAL,
-    SUCCESS,
 )
-from amadeus_orchestrator.client.streaming_client import MiracleStreamClient
 from amadeus_orchestrator.input.microphone import (
     MicrophoneStream,
     float32_to_pcm_s16le,
@@ -62,7 +60,6 @@ load_dotenv(PROJECT_ROOT / ".env", override=False)
 
 _DEFAULT_HOST = os.getenv("AMADEUS_ASR_HOST", "127.0.0.1")
 _DEFAULT_PORT = int(os.getenv("AMADEUS_ASR_PORT", "8070"))
-_DEFAULT_CHECKCODE = int(os.getenv("AMADEUS_ASR_CHECKCODE", "20250218"))
 _DEFAULT_SAMPLERATE = int(os.getenv("AMADEUS_MIC_SAMPLERATE", "16000"))
 _DEFAULT_CHANNELS = int(os.getenv("AMADEUS_MIC_CHANNELS", "1"))
 _CHUNK_INTERVAL_SEC = 0.3  # PCM chunk 전송 간격
@@ -144,7 +141,6 @@ class StreamingBridge(QObject):
         # params – set before start()
         self.host: str = ""
         self.port: int = 0
-        self.checkcode: int = 0
         self.mic_device: int | None = None
         self.samplerate: int = _DEFAULT_SAMPLERATE
         self.channels: int = _DEFAULT_CHANNELS
@@ -171,10 +167,9 @@ class StreamingBridge(QObject):
     # -- background thread -------------------------------------------------
 
     def _run(self) -> None:
-        client = MiracleStreamClient(
+        client = NfcpStreamClient(
             host=self.host,
             port=self.port,
-            checkcode=self.checkcode,
             connect_timeout=10.0,
             read_timeout=60.0,
         )
@@ -188,7 +183,7 @@ class StreamingBridge(QObject):
 
         try:
             # 1) connect + ping
-            self.status_changed.emit("서버 연결 중...", "#fa0")
+            self.status_changed.emit("서버 연결 중 (NFCP)...", "#fa0")
             client.connect()
             if not client.ping():
                 self.error_occurred.emit("서버 PING 실패")
@@ -197,12 +192,11 @@ class StreamingBridge(QObject):
 
             # 2) stream start
             ev = client.stream_start(
-                format_code=FORMAT_CODE_PCM_S16LE,
                 samplerate=self.samplerate,
                 channels=self.channels,
             )
-            if ev.status != SUCCESS:
-                self.error_occurred.emit(f"STREAM_START 실패 (status={ev.status})")
+            if ev.status != 0:
+                self.error_occurred.emit(f"STREAM_START 실패: {ev.text}")
                 return
 
             # 3) mic start
@@ -230,8 +224,8 @@ class StreamingBridge(QObject):
                 acc_samples = 0
 
                 ev = client.stream_chunk(pcm_bytes)
-                if ev.status != SUCCESS:
-                    self.error_occurred.emit(f"STREAM_CHUNK 오류 (status={ev.status})")
+                if ev.status != 0:
+                    self.error_occurred.emit(f"STREAM_CHUNK 오류: {ev.text}")
                     break
                 if ev.event_code == STREAM_EVENT_PARTIAL:
                     self.partial_text.emit(ev.text, ev.sequence_no)
@@ -243,7 +237,6 @@ class StreamingBridge(QObject):
             self._mic = None
 
             if client.connected:
-                # flush any remaining accumulated audio
                 if accumulated:
                     audio = np.concatenate(accumulated)
                     pcm_bytes = float32_to_pcm_s16le(audio)
@@ -254,7 +247,7 @@ class StreamingBridge(QObject):
 
                 try:
                     ev = client.stream_end()
-                    if ev.status == SUCCESS and ev.event_code == STREAM_EVENT_FINAL:
+                    if ev.status == 0 and ev.event_code == STREAM_EVENT_FINAL:
                         self.final_text.emit(ev.text, ev.sequence_no)
                 except Exception:
                     pass
@@ -288,6 +281,7 @@ class RealtimeAsrWindow(QMainWindow):
 
         self._devices = list_input_devices()
         self._streaming = False
+        self._finalized_lines: list[str] = []
 
         self._bridge = StreamingBridge()
         self._bridge.partial_text.connect(self._on_partial)
@@ -358,7 +352,7 @@ class RealtimeAsrWindow(QMainWindow):
 
         self._btn_clear = QPushButton("지우기")
         self._btn_clear.setMinimumHeight(36)
-        self._btn_clear.clicked.connect(lambda: self._text_edit.clear())
+        self._btn_clear.clicked.connect(self._on_clear)
         ctrl.addWidget(self._btn_clear)
         root.addLayout(ctrl)
 
@@ -391,6 +385,10 @@ class RealtimeAsrWindow(QMainWindow):
 
     # -- UI helpers --------------------------------------------------------
 
+    def _on_clear(self) -> None:
+        self._finalized_lines.clear()
+        self._text_edit.clear()
+
     def _set_controls_enabled(self, enabled: bool) -> None:
         self._edit_host.setEnabled(enabled)
         self._spin_port.setEnabled(enabled)
@@ -405,13 +403,13 @@ class RealtimeAsrWindow(QMainWindow):
     def _on_ping(self) -> None:
         host = self._edit_host.text().strip()
         port = self._spin_port.value()
-        client = MiracleStreamClient(host, port, _DEFAULT_CHECKCODE, connect_timeout=5.0, read_timeout=5.0)
+        client = NfcpStreamClient(host, port, connect_timeout=5.0, read_timeout=5.0)
         try:
             client.connect()
             ok = client.ping()
             client.close()
             if ok:
-                self._status_label.setText(f"PING 성공: {host}:{port}")
+                self._status_label.setText(f"PING 성공 (NFCP): {host}:{port}")
                 self._status_label.setStyleSheet("color: #0a0; font-size: 12px;")
             else:
                 self._status_label.setText(f"PING 실패: 서버가 비정상 응답")
@@ -434,7 +432,6 @@ class RealtimeAsrWindow(QMainWindow):
         mic_idx = self._devices[self._combo_mic.currentIndex()]["index"]
         self._bridge.host = self._edit_host.text().strip()
         self._bridge.port = self._spin_port.value()
-        self._bridge.checkcode = _DEFAULT_CHECKCODE
         self._bridge.mic_device = mic_idx
         self._bridge.samplerate = _DEFAULT_SAMPLERATE
         self._bridge.channels = _DEFAULT_CHANNELS
@@ -460,17 +457,29 @@ class RealtimeAsrWindow(QMainWindow):
     def _poll_level(self) -> None:
         self._gauge.set_level(self._bridge.mic_level)
 
+    def _refresh_text_edit(self, partial: str = "") -> None:
+        """Rebuild text area: finalized lines + current partial."""
+        lines = list(self._finalized_lines)
+        if partial:
+            lines.append(f"<span style='color:#88aaff;'>{partial}</span>")
+        self._text_edit.setHtml("<br>".join(lines))
+        sb = self._text_edit.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
     @Slot(str, int)
     def _on_partial(self, text: str, seq: int) -> None:
-        self._partial_label.setText(f"[partial #{seq}] {text}")
+        if not text:
+            return
+        self._partial_label.setText(f"[인식 중 #{seq}]")
+        self._refresh_text_edit(partial=text)
 
     @Slot(str, int)
     def _on_final(self, text: str, seq: int) -> None:
-        ts = time.strftime("%H:%M:%S")
-        self._text_edit.append(f"[{ts}] {text}")
+        if text:
+            ts = time.strftime("%H:%M:%S")
+            self._finalized_lines.append(f"<span style='color:#dcdcdc;'>[{ts}]</span> {text}")
         self._partial_label.setText("")
-        scrollbar = self._text_edit.verticalScrollBar()
-        scrollbar.setValue(scrollbar.maximum())
+        self._refresh_text_edit()
 
     @Slot(str, str)
     def _on_status(self, message: str, color: str) -> None:

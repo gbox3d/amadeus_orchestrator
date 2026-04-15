@@ -1,8 +1,8 @@
 """
-Synchronous streaming TCP client for MiracleASRServer.
+Synchronous NFCP streaming client for NeuroFlow ASR server.
 
 Designed to run inside a background thread. The caller sends PCM chunks
-and receives StreamEvent responses (ACK / PARTIAL / FINAL).
+and receives StreamEvent responses (ACK / PARTIAL / FINAL) via NFCP frames.
 """
 
 from __future__ import annotations
@@ -11,46 +11,51 @@ import socket
 from typing import NamedTuple
 
 from amadeus_orchestrator.client.protocol import (
-    LENGTH_FIELD,
-    REQUEST_HEADER,
-    RESPONSE_HEADER,
-    STREAM_EVENT_ACK,
-    STREAM_EVENT_FINAL,
-    STREAM_EVENT_PARTIAL,
-    STREAM_RESPONSE_EXT,
-    STREAM_START_BODY,
-    FORMAT_CODE_PCM_S16LE,
-    REQUEST_CODE_PING,
-    REQUEST_CODE_STREAM_CANCEL,
-    REQUEST_CODE_STREAM_CHUNK,
-    REQUEST_CODE_STREAM_END,
-    REQUEST_CODE_STREAM_START,
-    SUCCESS,
+    END_OF_STREAM,
+    CommandCode,
+    Frame,
+    MessageType,
+    StatusCode,
+    build_request_frame,
+    read_response_frame,
+    HEADER_SIZE,
 )
+
+# Event codes emitted by this client (kept for backward compat with UI)
+STREAM_EVENT_ACK = 0
+STREAM_EVENT_PARTIAL = 1
+STREAM_EVENT_FINAL = 2
 
 
 class StreamEvent(NamedTuple):
     """Single response from the server during a streaming session."""
-    status: int
-    event_code: int
+    status: int       # 0 = success (mapped from NFCP StatusCode)
+    event_code: int   # STREAM_EVENT_ACK / PARTIAL / FINAL
     sequence_no: int
     text: str
 
 
-class MiracleStreamClient:
-    """Blocking TCP client that drives one streaming session at a time."""
+def _status_ok(code: int) -> bool:
+    return code in (
+        int(StatusCode.NONE),
+        int(StatusCode.ACCEPTED),
+        int(StatusCode.PARTIAL),
+        int(StatusCode.COMPLETED),
+    )
+
+
+class NfcpStreamClient:
+    """Blocking TCP client that drives one NFCP streaming session at a time."""
 
     def __init__(
         self,
         host: str,
         port: int,
-        checkcode: int,
         connect_timeout: float = 10.0,
         read_timeout: float = 60.0,
     ):
         self.host = host
         self.port = port
-        self.checkcode = checkcode
         self.connect_timeout = connect_timeout
         self.read_timeout = read_timeout
         self._sock: socket.socket | None = None
@@ -75,21 +80,36 @@ class MiracleStreamClient:
         assert self._sock is not None
         self._sock.sendall(data)
 
-    def _read_stream_response(self) -> StreamEvent:
-        raw = self._recv_exact(RESPONSE_HEADER.size)
-        _checkcode, _req, status = RESPONSE_HEADER.unpack(raw)
+    def _read_frame(self) -> Frame:
+        return read_response_frame(self._recv_exact)
 
-        if status != SUCCESS:
-            return StreamEvent(status=status, event_code=-1, sequence_no=-1, text="")
+    def _to_stream_event(self, frame: Frame) -> StreamEvent:
+        status_code = frame.header.status_code
+        meta = frame.meta or {}
 
-        ext = self._recv_exact(STREAM_RESPONSE_EXT.size)
-        event_code, seq, payload_len = STREAM_RESPONSE_EXT.unpack(ext)
+        if not _status_ok(status_code):
+            error_msg = meta.get("error", f"server error (status={status_code})")
+            return StreamEvent(status=1, event_code=-1, sequence_no=-1, text=error_msg)
 
-        text = ""
-        if payload_len > 0:
-            text = self._recv_exact(payload_len).decode("utf-8")
+        # Map NFCP status to event code
+        if status_code == int(StatusCode.ACCEPTED):
+            event_code = STREAM_EVENT_ACK
+        elif status_code == int(StatusCode.COMPLETED):
+            event_code = STREAM_EVENT_FINAL
+        else:
+            event_code = STREAM_EVENT_PARTIAL
 
-        return StreamEvent(status=SUCCESS, event_code=event_code, sequence_no=seq, text=text)
+        # Also check meta.event for explicit override
+        event_str = meta.get("event", "")
+        if event_str == "final":
+            event_code = STREAM_EVENT_FINAL
+        elif event_str == "partial":
+            event_code = STREAM_EVENT_PARTIAL
+
+        text = str(meta.get("text", ""))
+        seq = int(meta.get("sequence_no", frame.header.sequence_no))
+
+        return StreamEvent(status=0, event_code=event_code, sequence_no=seq, text=text)
 
     # ------------------------------------------------------------------
     # Connection lifecycle
@@ -114,10 +134,9 @@ class MiracleStreamClient:
         return self._sock is not None
 
     def ping(self) -> bool:
-        self._send(REQUEST_HEADER.pack(self.checkcode, REQUEST_CODE_PING))
-        raw = self._recv_exact(RESPONSE_HEADER.size)
-        _checkcode, _req, status = RESPONSE_HEADER.unpack(raw)
-        return status == SUCCESS
+        self._send(build_request_frame(int(CommandCode.PING)))
+        frame = self._read_frame()
+        return _status_ok(frame.header.status_code)
 
     # ------------------------------------------------------------------
     # Streaming session
@@ -125,28 +144,35 @@ class MiracleStreamClient:
 
     def stream_start(
         self,
-        format_code: int = FORMAT_CODE_PCM_S16LE,
         samplerate: int = 16000,
         channels: int = 1,
     ) -> StreamEvent:
-        self._send(
-            REQUEST_HEADER.pack(self.checkcode, REQUEST_CODE_STREAM_START)
-            + STREAM_START_BODY.pack(format_code, samplerate, channels)
-        )
-        return self._read_stream_response()
+        self._send(build_request_frame(
+            int(CommandCode.ASR_TRANSCRIBE_STREAM),
+            meta={
+                "action": "start",
+                "samplerate": samplerate,
+                "channels": channels,
+                "format": "pcm_s16le",
+            },
+        ))
+        return self._to_stream_event(self._read_frame())
 
     def stream_chunk(self, audio_bytes: bytes) -> StreamEvent:
-        self._send(
-            REQUEST_HEADER.pack(self.checkcode, REQUEST_CODE_STREAM_CHUNK)
-            + LENGTH_FIELD.pack(len(audio_bytes))
-            + audio_bytes
-        )
-        return self._read_stream_response()
+        self._send(build_request_frame(
+            int(CommandCode.ASR_TRANSCRIBE_STREAM),
+            data=audio_bytes,
+        ))
+        return self._to_stream_event(self._read_frame())
 
     def stream_end(self) -> StreamEvent:
-        self._send(REQUEST_HEADER.pack(self.checkcode, REQUEST_CODE_STREAM_END))
-        return self._read_stream_response()
+        self._send(build_request_frame(
+            int(CommandCode.ASR_TRANSCRIBE_STREAM),
+            meta={"action": "end"},
+            flags=END_OF_STREAM,
+        ))
+        return self._to_stream_event(self._read_frame())
 
     def stream_cancel(self) -> StreamEvent:
-        self._send(REQUEST_HEADER.pack(self.checkcode, REQUEST_CODE_STREAM_CANCEL))
-        return self._read_stream_response()
+        """Cancel is the same as end for NFCP."""
+        return self.stream_end()

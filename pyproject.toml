@@ -17,8 +17,8 @@ dependencies = [
 ]
 
 [project.scripts]
-amadeus-orchestrator-mic-transcribe = "amadeus_orchestrator.cli.mic_transcribe:main"
 amadeus-orchestrator-realtime = "amadeus_orchestrator.ui.realtime_window:main"
+amadeus-orchestrator-realtime-cli = "amadeus_orchestrator.cli.realtime_transcribe:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/amadeus_orchestrator"]
